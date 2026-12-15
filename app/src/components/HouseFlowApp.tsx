@@ -1,12 +1,43 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { User } from "@supabase/supabase-js";
+import { DraftReminderInput, InAppReminder } from "@/lib/aiSchemas";
 import {
   advanceWeeklyRotation,
   cycleChoreStatus,
+  DISHWASHER_CHORE_TITLE,
   isGarbageNight,
+  resetStaleDailyRules,
+  WEEKLY_HOUSE_CHORES,
 } from "@/lib/logic";
-import { createSeedState, loadState, resetState, saveState } from "@/lib/storage";
+import { generateUuid } from "@/lib/seed";
+import { getSupabaseClient } from "@/lib/supabaseClient";
+import {
+  DEFAULT_WEATHER_LOCATION,
+  readSavedHouseLocation,
+} from "@/lib/weather";
+import {
+  advanceWeeklyRotationInDb,
+  clearDishEntry,
+  insertChoreInDb,
+  insertDishEntry,
+  insertHouseRuleInDb,
+  insertRepairIssueInDb,
+  insertSupplyItemInDb,
+  loadUserHouseFlowState,
+  markTrashDoneInDb,
+  replaceWeeklyChoresInDb,
+  resetUserHouseFlowState,
+  updateChoreStatusInDb,
+  updateGarbageDayInDb,
+  updateHouseholdNameInDb,
+  updateHouseRuleCheckedInDb,
+  updateMemberLabelsInDb,
+  updateRepairIssueStatusInDb,
+  updateSupplyItemStatusInDb,
+  upsertUiPreferences,
+} from "@/lib/supabaseData";
 import {
   ChoreArea,
   DayOfWeek,
@@ -14,41 +45,297 @@ import {
   RepairStatus,
   SupplyStatus,
   TabKey,
+  UiPreferences,
 } from "@/lib/types";
+import AuthScreen from "./AuthScreen";
 import ChoresTab from "./ChoresTab";
+import DraftReminderModal from "./DraftReminderModal";
 import QuickAddModal from "./QuickAddModal";
 import RepairsTab from "./RepairsTab";
+import RoommatesTab from "./RoommatesTab";
 import SuppliesTab from "./SuppliesTab";
 import TodayTab from "./TodayTab";
 
 const TABS: { key: TabKey; label: string }[] = [
-  { key: "today", label: "Today" },
   { key: "supplies", label: "Supplies" },
   { key: "chores", label: "Chores" },
+  { key: "today", label: "Home" },
   { key: "repairs", label: "Repairs" },
+  { key: "roommates", label: "Roommates" },
 ];
 
-/** Root HouseFlow mobile-first app workspace backed by browser localStorage. */
+/** Root HouseFlow mobile-first app workspace backed by Supabase Auth & PostgreSQL tables. */
 export default function HouseFlowApp() {
-  const [state, setState] = useState<HouseFlowState>(() => createSeedState());
-  const [hydrated, setHydrated] = useState(false);
+  const client = getSupabaseClient();
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [state, setState] = useState<HouseFlowState | null>(null);
+  const [loadingData, setLoadingData] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [quickAddMode, setQuickAddMode] = useState<"dish" | "chore" | null>(null);
+  const [draftTarget, setDraftTarget] = useState<DraftReminderInput | null>(
+    null
+  );
+  const [inAppReminders, setInAppReminders] = useState<InAppReminder[]>([]);
+  const [savedWeatherAddress, setSavedWeatherAddress] = useState<string | null>(
+    null
+  );
+  const activeLoadUserIdRef = useRef<string | null>(null);
+  const loadedUserIdRef = useRef<string | null>(null);
+  const rulesRef = useRef(state?.rules ?? []);
+  rulesRef.current = state?.rules ?? [];
+
+  const householdId = state?.household.id;
 
   useEffect(() => {
-    setState(loadState());
-    setHydrated(true);
-  }, []);
+    if (!householdId || typeof window === "undefined") {
+      setSavedWeatherAddress(null);
+      return;
+    }
+    setSavedWeatherAddress(readSavedHouseLocation(householdId)?.address ?? null);
+    try {
+      const saved = window.localStorage.getItem(
+        `houseflow_in_app_reminders_${householdId}`
+      );
+      if (!saved) {
+        setInAppReminders([]);
+        return;
+      }
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) {
+        setInAppReminders(parsed as InAppReminder[]);
+      }
+    } catch {
+      setInAppReminders([]);
+    }
+  }, [householdId]);
+
+  const saveInAppReminders = useCallback(
+    (next: InAppReminder[]) => {
+      setInAppReminders(next);
+      if (householdId && typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(
+            `houseflow_in_app_reminders_${householdId}`,
+            JSON.stringify(next)
+          );
+        } catch {
+          // Ignore storage quota errors cleanly.
+        }
+      }
+    },
+    [householdId]
+  );
+
+  function handlePostInAppReminder(
+    message: string,
+    targetLabel: string,
+    itemTitle: string,
+    stayOnCurrentTab = false
+  ) {
+    if (!state) return;
+    const entry: InAppReminder = {
+      id: generateUuid(),
+      targetLabel,
+      itemTitle,
+      message,
+      createdByLabel: state.preferences.activeMemberLabel,
+      createdAt: new Date().toISOString(),
+    };
+    saveInAppReminders([entry, ...inAppReminders]);
+    if (!stayOnCurrentTab && state.preferences.activeTab !== "today") {
+      setTab("today");
+    }
+  }
+
+  function handleDismissInAppReminder(reminderId: string) {
+    saveInAppReminders(inAppReminders.filter((r) => r.id !== reminderId));
+  }
+
+  const loadForUser = useCallback(
+    async (activeUser: User, force = false) => {
+      if (!client) return;
+      if (
+        !force &&
+        (activeLoadUserIdRef.current === activeUser.id ||
+          loadedUserIdRef.current === activeUser.id)
+      ) {
+        return;
+      }
+      activeLoadUserIdRef.current = activeUser.id;
+      setLoadingData(true);
+      setSyncError(null);
+      try {
+        const loaded = await loadUserHouseFlowState(client, activeUser.id);
+        loadedUserIdRef.current = activeUser.id;
+        setState(loaded);
+      } catch (err) {
+        setSyncError(
+          err instanceof Error ? err.message : "Failed to load household data."
+        );
+      } finally {
+        if (activeLoadUserIdRef.current === activeUser.id) {
+          activeLoadUserIdRef.current = null;
+        }
+        setLoadingData(false);
+      }
+    },
+    [client]
+  );
 
   useEffect(() => {
-    if (!hydrated) return;
-    saveState(state);
-    document.documentElement.classList.toggle(
-      "dark",
-      state.preferences.theme === "dark"
+    if (!client) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+
+    client.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) {
+        setSyncError(error.message);
+      }
+      const sessionUser = data.session?.user ?? null;
+      setUser(sessionUser);
+      setAuthReady(true);
+      if (sessionUser) {
+        void loadForUser(sessionUser);
+      }
+    });
+
+    const {
+      data: { subscription },
+    } = client.auth.onAuthStateChange((_event, session) => {
+      if (!active) return;
+      const nextUser = session?.user ?? null;
+      setUser(nextUser);
+      setAuthReady(true);
+      if (nextUser) {
+        void loadForUser(nextUser);
+      } else {
+        loadedUserIdRef.current = null;
+        activeLoadUserIdRef.current = null;
+        setState(null);
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [client, loadForUser]);
+
+  useEffect(() => {
+    const isDarkTheme = state?.preferences.theme === "dark";
+    document.documentElement.classList.toggle("dark", Boolean(isDarkTheme));
+  }, [state?.preferences.theme]);
+
+  useEffect(() => {
+    if (!client || !householdId) return;
+
+    function resetIfNewDay() {
+      const currentRules = rulesRef.current;
+      if (currentRules.length === 0) return;
+      const { rules: nextRules, resetIds } = resetStaleDailyRules(currentRules);
+      if (resetIds.length === 0) return;
+
+      const resetSet = new Set(resetIds);
+      setState((prev) => (prev ? { ...prev, rules: nextRules } : prev));
+      for (const rule of nextRules) {
+        if (resetSet.has(rule.id)) {
+          runSync(() =>
+            updateHouseRuleCheckedInDb(
+              client!,
+              rule.id,
+              false,
+              rule.lastCheckedAt
+            )
+          );
+        }
+      }
+    }
+
+    const intervalId = window.setInterval(resetIfNewDay, 60_000);
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") resetIfNewDay();
+    };
+    window.addEventListener("focus", resetIfNewDay);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", resetIfNewDay);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [client, householdId]);
+
+  function runSync(task: () => Promise<void>) {
+    void task().catch((err) => {
+      setSyncError(
+        err instanceof Error ? err.message : "Failed to save changes to Supabase."
+      );
+    });
+  }
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-gray-200 px-3 py-8 text-gray-900 dark:bg-slate-950 dark:text-slate-100">
+        <div className="mx-auto max-w-[390px] rounded-[28px] border border-gray-200 bg-white p-6 text-center text-xs text-gray-600 shadow-lg dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+          Checking session...
+        </div>
+      </div>
     );
-  }, [state, hydrated]);
+  }
 
+  if (!client || !user) {
+    return <AuthScreen client={client} />;
+  }
+
+  if (loadingData && !state) {
+    return (
+      <div className="min-h-screen bg-gray-200 px-3 py-8 text-gray-900 dark:bg-slate-950 dark:text-slate-100">
+        <div className="mx-auto max-w-[390px] rounded-[28px] border border-gray-200 bg-white p-6 text-center text-xs text-gray-600 shadow-lg dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+          Loading your household...
+        </div>
+      </div>
+    );
+  }
+
+  if (!state) {
+    return (
+      <div className="min-h-screen bg-gray-200 px-3 py-8 text-gray-900 dark:bg-slate-950 dark:text-slate-100">
+        <div className="mx-auto max-w-[390px] space-y-3 rounded-[28px] border border-gray-200 bg-white p-6 text-xs shadow-lg dark:border-slate-700 dark:bg-slate-900">
+          <p className="font-bold text-red-700">Could not load HouseFlow data</p>
+          {syncError && <p className="text-gray-600 dark:text-slate-300">{syncError}</p>}
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => void loadForUser(user, true)}
+              className="rounded-xl bg-teal-700 px-3 py-2 font-semibold text-white"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => void client.auth.signOut()}
+              className="rounded-xl border border-gray-300 px-3 py-2 font-semibold"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const activeUser = user;
   const { household, preferences, dishes, chores, supplies, repairs, rules } = state;
+  const headerAddress =
+    savedWeatherAddress ??
+    (household.name && household.name !== "Maple St. House"
+      ? household.name
+      : DEFAULT_WEATHER_LOCATION.address);
   const activeTab = preferences.activeTab;
   const isDark = preferences.theme === "dark";
   const nowMs = Date.now() + preferences.simulatedHoursOffset * 60 * 60 * 1000;
@@ -59,249 +346,444 @@ export default function HouseFlowApp() {
     preferences.forceGarbageEve
   );
 
+  function updatePreferences(updater: (prev: UiPreferences) => UiPreferences) {
+    setState((prev) => {
+      if (!prev) return prev;
+      const nextPrefs = updater(prev.preferences);
+      runSync(() =>
+        upsertUiPreferences(client!, activeUser.id, prev.household.id, nextPrefs)
+      );
+      return {
+        ...prev,
+        preferences: nextPrefs,
+      };
+    });
+  }
+
   function setTab(tab: TabKey) {
-    setState((prev) => ({
-      ...prev,
-      preferences: { ...prev.preferences, activeTab: tab },
-    }));
+    updatePreferences((prev) => ({ ...prev, activeTab: tab }));
   }
 
   function toggleTheme() {
-    setState((prev) => ({
+    updatePreferences((prev) => ({
       ...prev,
-      preferences: {
-        ...prev.preferences,
-        theme: prev.preferences.theme === "dark" ? "light" : "dark",
-      },
+      theme: prev.theme === "dark" ? "light" : "dark",
     }));
   }
 
   function setActiveMember(memberLabel: string) {
-    setState((prev) => ({
-      ...prev,
-      preferences: { ...prev.preferences, activeMemberLabel: memberLabel },
-    }));
+    updatePreferences((prev) => ({ ...prev, activeMemberLabel: memberLabel }));
   }
 
   function handleAddDish(description: string) {
-    setState((prev) => ({
-      ...prev,
-      dishes: [
-        {
-          id: `dish-${Date.now()}`,
-          householdId: prev.household.id,
-          loggedByLabel: prev.preferences.activeMemberLabel,
-          description,
-          createdAt: new Date().toISOString(),
-          clearedAt: null,
-        },
-        ...prev.dishes,
-      ],
-    }));
+    const newDish = {
+      id: generateUuid(),
+      householdId: household.id,
+      loggedByLabel: preferences.activeMemberLabel,
+      description,
+      createdAt: new Date().toISOString(),
+      clearedAt: null,
+    };
+    setState((prev) =>
+      prev ? { ...prev, dishes: [newDish, ...prev.dishes] } : prev
+    );
+    runSync(() => insertDishEntry(client!, activeUser.id, newDish));
   }
 
   function handleClearDish(dishId: string) {
     const clearedAt = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      dishes: prev.dishes.map((d) =>
-        d.id === dishId ? { ...d, clearedAt } : d
-      ),
-    }));
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            dishes: prev.dishes.map((d) =>
+              d.id === dishId ? { ...d, clearedAt } : d
+            ),
+          }
+        : prev
+    );
+    runSync(() => clearDishEntry(client!, dishId, clearedAt));
   }
 
   function handleMarkTrashDone() {
-    setState((prev) => ({
-      ...prev,
-      trashCompletedBy: prev.preferences.activeMemberLabel,
-    }));
+    const completedBy = preferences.activeMemberLabel;
+    setState((prev) =>
+      prev ? { ...prev, trashCompletedBy: completedBy } : prev
+    );
+    runSync(() =>
+      markTrashDoneInDb(client!, activeUser.id, household.id, completedBy)
+    );
   }
 
   function handleChangeGarbageDay(day: DayOfWeek) {
-    setState((prev) => ({
-      ...prev,
-      household: { ...prev.household, garbageDay: day },
-      trashCompletedBy: null,
-    }));
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, garbageDay: day },
+            trashCompletedBy: null,
+          }
+        : prev
+    );
+    runSync(() => updateGarbageDayInDb(client!, household.id, day));
   }
 
   function handleCycleChore(choreId: string) {
     const nowIso = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      chores: prev.chores.map((c) => {
-        if (c.id !== choreId) return c;
-        const nextStatus = cycleChoreStatus(c.status);
-        return {
-          ...c,
-          status: nextStatus,
-          completedAt: nextStatus === "completed" ? nowIso : null,
-        };
-      }),
-    }));
+    const targetChore = chores.find((c) => c.id === choreId);
+    if (!targetChore) return;
+    const nextStatus = cycleChoreStatus(targetChore.status);
+    const nextCompletedAt = nextStatus === "completed" ? nowIso : null;
+
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            chores: prev.chores.map((c) =>
+              c.id === choreId
+                ? { ...c, status: nextStatus, completedAt: nextCompletedAt }
+                : c
+            ),
+          }
+        : prev
+    );
+    runSync(() =>
+      updateChoreStatusInDb(client!, choreId, nextStatus, nextCompletedAt)
+    );
+
+    if (
+      targetChore.title.trim().toLowerCase() ===
+      DISHWASHER_CHORE_TITLE.toLowerCase()
+    ) {
+      if (nextStatus === "completed") {
+        handlePostInAppReminder(
+          "Dishwasher cycle finished — please unload the clean dishes!",
+          "House",
+          DISHWASHER_CHORE_TITLE,
+          true
+        );
+      } else if (nextStatus === "open") {
+        saveInAppReminders(
+          inAppReminders.filter(
+            (r) => r.itemTitle !== DISHWASHER_CHORE_TITLE
+          )
+        );
+      }
+    }
   }
 
   function handleAddChore(
     title: string,
     area: ChoreArea,
-    assignedToLabel: string
+    assignedToLabel: string,
+    options?: { isWeeklyRotation?: boolean; rotationIndex?: number }
   ) {
-    setState((prev) => ({
-      ...prev,
-      chores: [
-        {
-          id: `chore-${Date.now()}`,
-          householdId: prev.household.id,
-          title,
-          area,
-          status: "open",
-          assignedToLabel,
-          isWeeklyRotation: false,
-          rotationIndex: 0,
-          completedAt: null,
-        },
-        ...prev.chores,
-      ],
-    }));
+    const newChore = {
+      id: generateUuid(),
+      householdId: household.id,
+      title,
+      area,
+      status: "open" as const,
+      assignedToLabel,
+      isWeeklyRotation: options?.isWeeklyRotation ?? false,
+      rotationIndex: options?.rotationIndex ?? 0,
+      completedAt: null,
+    };
+    setState((prev) =>
+      prev ? { ...prev, chores: [newChore, ...prev.chores] } : prev
+    );
+    runSync(() => insertChoreInDb(client!, activeUser.id, newChore));
+  }
+
+  function handleSyncStandardWeeklyChores() {
+    const nextWeekly = WEEKLY_HOUSE_CHORES.map((template) => {
+      const idx =
+        household.memberLabels.length > 0
+          ? template.rotationIndex % household.memberLabels.length
+          : 0;
+      return {
+        id: generateUuid(),
+        householdId: household.id,
+        title: template.title,
+        area: template.area,
+        status: "open" as const,
+        assignedToLabel: household.memberLabels[idx] ?? "Housemate",
+        isWeeklyRotation: true,
+        rotationIndex: idx,
+        completedAt: null,
+      };
+    });
+
+    setState((prev) => {
+      if (!prev) return prev;
+      const customChores = prev.chores.filter((c) => !c.isWeeklyRotation);
+      return {
+        ...prev,
+        chores: [...nextWeekly, ...customChores],
+      };
+    });
+    runSync(() =>
+      replaceWeeklyChoresInDb(client!, activeUser.id, household.id, nextWeekly)
+    );
   }
 
   function handleAdvanceWeek() {
-    setState((prev) => ({
-      ...prev,
-      weekNumber: prev.weekNumber + 1,
-      trashCompletedBy: null,
-      chores: advanceWeeklyRotation(prev.chores, prev.household.memberLabels),
-    }));
+    const nextChores = advanceWeeklyRotation(chores, household.memberLabels);
+    const weeklyChores = nextChores.filter((c) => c.isWeeklyRotation);
+
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            weekNumber: prev.weekNumber + 1,
+            trashCompletedBy: null,
+            chores: nextChores,
+          }
+        : prev
+    );
+    runSync(() =>
+      advanceWeeklyRotationInDb(
+        client!,
+        activeUser.id,
+        household.id,
+        weeklyChores,
+        preferences.activeMemberLabel
+      )
+    );
   }
 
   function handleSetSupplyStatus(supplyId: string, nextStatus: SupplyStatus) {
     const nowIso = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      supplies: prev.supplies.map((s) =>
-        s.id === supplyId
-          ? {
-              ...s,
-              status: nextStatus,
-              updatedByLabel: prev.preferences.activeMemberLabel,
-              updatedAt: nowIso,
-            }
-          : s
-      ),
-    }));
+    const updatedBy = preferences.activeMemberLabel;
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            supplies: prev.supplies.map((s) =>
+              s.id === supplyId
+                ? {
+                    ...s,
+                    status: nextStatus,
+                    updatedByLabel: updatedBy,
+                    updatedAt: nowIso,
+                  }
+                : s
+            ),
+          }
+        : prev
+    );
+    runSync(() =>
+      updateSupplyItemStatusInDb(client!, supplyId, nextStatus, updatedBy, nowIso)
+    );
   }
 
   function handleAddSupply(name: string, status: SupplyStatus, note: string) {
-    setState((prev) => ({
-      ...prev,
-      supplies: [
-        {
-          id: `sup-${Date.now()}`,
-          householdId: prev.household.id,
-          name,
-          status,
-          note,
-          updatedByLabel: prev.preferences.activeMemberLabel,
-          updatedAt: new Date().toISOString(),
-        },
-        ...prev.supplies,
-      ],
-    }));
+    const newSupply = {
+      id: generateUuid(),
+      householdId: household.id,
+      name,
+      status,
+      note,
+      updatedByLabel: preferences.activeMemberLabel,
+      updatedAt: new Date().toISOString(),
+    };
+    setState((prev) =>
+      prev ? { ...prev, supplies: [newSupply, ...prev.supplies] } : prev
+    );
+    runSync(() => insertSupplyItemInDb(client!, activeUser.id, newSupply));
   }
 
   function handleSetRepairStatus(repairId: string, nextStatus: RepairStatus) {
     const nowIso = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      repairs: prev.repairs.map((r) =>
-        r.id === repairId
-          ? {
-              ...r,
-              status: nextStatus,
-              fixedAt: nextStatus === "fixed" ? nowIso : null,
-            }
-          : r
-      ),
-    }));
+    const fixedAt = nextStatus === "fixed" ? nowIso : null;
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            repairs: prev.repairs.map((r) =>
+              r.id === repairId
+                ? { ...r, status: nextStatus, fixedAt }
+                : r
+            ),
+          }
+        : prev
+    );
+    runSync(() =>
+      updateRepairIssueStatusInDb(client!, repairId, nextStatus, fixedAt)
+    );
   }
 
   function handleAddRepair(title: string, location: string) {
     const nowIso = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      repairs: [
-        {
-          id: `rep-${Date.now()}`,
-          householdId: prev.household.id,
-          title,
-          location,
-          status: "reported",
-          loggedByLabel: prev.preferences.activeMemberLabel,
-          createdAt: nowIso,
-          reportedAt: nowIso,
-          fixedAt: null,
-        },
-        ...prev.repairs,
-      ],
-    }));
+    const newRepair = {
+      id: generateUuid(),
+      householdId: household.id,
+      title,
+      location,
+      status: "reported" as const,
+      loggedByLabel: preferences.activeMemberLabel,
+      createdAt: nowIso,
+      reportedAt: nowIso,
+      fixedAt: null,
+    };
+    setState((prev) =>
+      prev ? { ...prev, repairs: [newRepair, ...prev.repairs] } : prev
+    );
+    runSync(() => insertRepairIssueInDb(client!, activeUser.id, newRepair));
   }
 
   function handleToggleRule(ruleId: string) {
-    const nowIso = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      rules: prev.rules.map((r) =>
-        r.id === ruleId
-          ? {
-              ...r,
-              checked: !r.checked,
-              lastCheckedAt: !r.checked ? nowIso : null,
-            }
-          : r
-      ),
-    }));
+    const targetRule = rules.find((r) => r.id === ruleId);
+    if (!targetRule) return;
+    const nextChecked = !targetRule.checked;
+    const nextLastCheckedAt = nextChecked ? new Date().toISOString() : null;
+
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            rules: prev.rules.map((r) =>
+              r.id === ruleId
+                ? {
+                    ...r,
+                    checked: nextChecked,
+                    lastCheckedAt: nextLastCheckedAt,
+                  }
+                : r
+            ),
+          }
+        : prev
+    );
+    runSync(() =>
+      updateHouseRuleCheckedInDb(
+        client!,
+        ruleId,
+        nextChecked,
+        nextLastCheckedAt
+      )
+    );
   }
 
   function handleAddRule(title: string, subtitle: string) {
-    setState((prev) => ({
-      ...prev,
-      rules: [
-        ...prev.rules,
-        {
-          id: `rule-${Date.now()}`,
-          householdId: prev.household.id,
-          title,
-          subtitle,
-          checked: false,
-          lastCheckedAt: null,
-        },
-      ],
-    }));
+    const newRule = {
+      id: generateUuid(),
+      householdId: household.id,
+      title,
+      subtitle,
+      checked: false,
+      lastCheckedAt: null,
+    };
+    setState((prev) =>
+      prev ? { ...prev, rules: [...prev.rules, newRule] } : prev
+    );
+    runSync(() => insertHouseRuleInDb(client!, activeUser.id, newRule));
   }
 
   function handleToggleSimulatedHours() {
-    setState((prev) => ({
+    updatePreferences((prev) => ({
       ...prev,
-      preferences: {
-        ...prev.preferences,
-        simulatedHoursOffset:
-          prev.preferences.simulatedHoursOffset > 0 ? 0 : 3,
-      },
+      simulatedHoursOffset: prev.simulatedHoursOffset > 0 ? 0 : 3,
     }));
   }
 
   function handleToggleForceGarbageEve() {
-    setState((prev) => ({
+    updatePreferences((prev) => ({
       ...prev,
-      preferences: {
-        ...prev.preferences,
-        forceGarbageEve: !prev.preferences.forceGarbageEve,
-      },
+      forceGarbageEve: !prev.forceGarbageEve,
     }));
   }
 
+  function handleAddRoommate(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const nextLabels = [...household.memberLabels, trimmed];
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, memberLabels: nextLabels },
+          }
+        : prev
+    );
+    runSync(() => updateMemberLabelsInDb(client!, household.id, nextLabels));
+  }
+
+  function handleRenameRoommate(oldName: string, newName: string) {
+    const trimmed = newName.trim();
+    if (!trimmed || oldName === trimmed) return;
+    const nextLabels = household.memberLabels.map((label) =>
+      label === oldName ? trimmed : label
+    );
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, memberLabels: nextLabels },
+            chores: prev.chores.map((c) =>
+              c.assignedToLabel === oldName
+                ? { ...c, assignedToLabel: trimmed }
+                : c
+            ),
+          }
+        : prev
+    );
+    runSync(() => updateMemberLabelsInDb(client!, household.id, nextLabels));
+    if (preferences.activeMemberLabel === oldName) {
+      setActiveMember(trimmed);
+    }
+  }
+
+  function handleRemoveRoommate(name: string) {
+    if (household.memberLabels.length <= 1) return;
+    const nextLabels = household.memberLabels.filter((label) => label !== name);
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, memberLabels: nextLabels },
+          }
+        : prev
+    );
+    runSync(() => updateMemberLabelsInDb(client!, household.id, nextLabels));
+    if (preferences.activeMemberLabel === name && nextLabels[0]) {
+      setActiveMember(nextLabels[0]);
+    }
+  }
+
+  function handleHouseAddressChange(nextAddress: string) {
+    const trimmed = nextAddress.trim();
+    if (!trimmed) return;
+    setSavedWeatherAddress(trimmed);
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, name: trimmed },
+          }
+        : prev
+    );
+    runSync(() => updateHouseholdNameInDb(client!, household.id, trimmed));
+  }
+
   function handleResetSampleData() {
-    setState(resetState());
+    setLoadingData(true);
+    setSyncError(null);
+    void resetUserHouseFlowState(client!, activeUser.id)
+      .then((freshState) => {
+        setState(freshState);
+      })
+      .catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : "Failed to reset sample data."
+        );
+      })
+      .finally(() => {
+        setLoadingData(false);
+      });
+  }
+
+  function handleSignOut() {
+    void client!.auth.signOut();
   }
 
   return (
@@ -310,8 +792,10 @@ export default function HouseFlowApp() {
         <div className="mx-auto flex min-h-[640px] max-w-[390px] flex-col overflow-hidden rounded-[28px] border border-gray-200 bg-gray-50 shadow-lg dark:border-slate-700 dark:bg-slate-900">
           {/* App Header */}
           <header className="flex items-center justify-between gap-2 border-b border-gray-200 bg-white px-4 py-3.5 dark:border-slate-700 dark:bg-slate-800">
-            <div>
-              <h1 className="text-base font-bold">{household.name}</h1>
+            <div className="min-w-0">
+              <h1 className="truncate text-base font-bold" title={headerAddress}>
+                {headerAddress}
+              </h1>
               <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-slate-400">
                 <span>Invite: {household.inviteCode}</span>
                 <span>·</span>
@@ -337,21 +821,50 @@ export default function HouseFlowApp() {
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="rounded-full bg-gray-100 px-3 py-1.5 text-[11px] font-semibold text-gray-800 hover:bg-gray-200 dark:bg-slate-700 dark:text-slate-100 dark:hover:bg-slate-600"
-            >
-              Mode: {isDark ? "Light" : "Dark"}
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="rounded-full bg-gray-100 px-2.5 py-1.5 text-[11px] font-semibold text-gray-800 hover:bg-gray-200 dark:bg-slate-700 dark:text-slate-100 dark:hover:bg-slate-600"
+              >
+                Mode: {isDark ? "Light" : "Dark"}
+              </button>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="rounded-full border border-gray-200 px-2.5 py-1.5 text-[11px] font-semibold text-gray-600 hover:bg-gray-100 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-700"
+              >
+                Sign Out
+              </button>
+            </div>
           </header>
+
+          {syncError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-[11px] text-red-800"
+            >
+              <span>{syncError}</span>
+              <button
+                type="button"
+                onClick={() => setSyncError(null)}
+                className="font-semibold underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {/* Main Tab Content */}
           <main className="flex-1 p-3.5">
             {activeTab === "today" && (
               <TodayTab
+                householdId={household.id}
+                householdName={headerAddress}
                 dishes={dishes}
                 chores={chores}
+                supplies={supplies}
+                repairs={repairs}
                 rules={rules}
                 memberLabels={household.memberLabels}
                 activeMemberLabel={preferences.activeMemberLabel}
@@ -359,12 +872,17 @@ export default function HouseFlowApp() {
                 garbageDue={garbageDue}
                 trashCompletedBy={state.trashCompletedBy}
                 nowMs={nowMs}
+                weekNumber={state.weekNumber}
+                inAppReminders={inAppReminders}
                 onClearDish={handleClearDish}
                 onMarkTrashDone={handleMarkTrashDone}
                 onCycleChore={handleCycleChore}
                 onToggleRule={handleToggleRule}
                 onAddRule={handleAddRule}
                 onOpenQuickAdd={(mode) => setQuickAddMode(mode)}
+                onDraftReminder={(target) => setDraftTarget(target)}
+                onDismissInAppReminder={handleDismissInAppReminder}
+                onHouseAddressChange={handleHouseAddressChange}
               />
             )}
 
@@ -373,6 +891,7 @@ export default function HouseFlowApp() {
                 supplies={supplies}
                 onSetSupplyStatus={handleSetSupplyStatus}
                 onAddSupply={handleAddSupply}
+                onDraftReminder={(target) => setDraftTarget(target)}
               />
             )}
 
@@ -382,15 +901,18 @@ export default function HouseFlowApp() {
                 memberLabels={household.memberLabels}
                 weekNumber={state.weekNumber}
                 garbageDay={household.garbageDay}
+                nowMs={nowMs}
                 onCycleChore={handleCycleChore}
                 onAdvanceWeek={handleAdvanceWeek}
                 onChangeGarbageDay={handleChangeGarbageDay}
                 onOpenAddChore={() => setQuickAddMode("chore")}
+                onSyncStandardWeeklyChores={handleSyncStandardWeeklyChores}
               />
             )}
 
             {activeTab === "repairs" && (
               <RepairsTab
+                householdId={household.id}
                 repairs={repairs}
                 simulatedHoursOffset={preferences.simulatedHoursOffset}
                 forceGarbageEve={preferences.forceGarbageEve}
@@ -401,15 +923,47 @@ export default function HouseFlowApp() {
                 onResetSampleData={handleResetSampleData}
               />
             )}
+
+            {activeTab === "roommates" && (
+              <RoommatesTab
+                householdId={household.id}
+                memberLabels={household.memberLabels}
+                activeMemberLabel={preferences.activeMemberLabel}
+                onAddRoommate={handleAddRoommate}
+                onRenameRoommate={handleRenameRoommate}
+                onRemoveRoommate={handleRemoveRoommate}
+                onSelectActiveMember={setActiveMember}
+              />
+            )}
           </main>
 
-          {/* Bottom 4-Tab Bar */}
+          {/* Bottom 5-Tab Bar with centered big Home button */}
           <nav
             aria-label="Primary tabs"
-            className="grid grid-cols-4 gap-1 border-t border-gray-200 bg-white px-1.5 pb-2.5 pt-1.5 dark:border-slate-700 dark:bg-slate-800"
+            className="grid grid-cols-[1fr_1fr_1.35fr_1fr_1fr] items-end gap-1 border-t border-gray-200 bg-white px-1.5 pb-2.5 pt-2 dark:border-slate-700 dark:bg-slate-800"
           >
             {TABS.map((tab) => {
               const isActive = activeTab === tab.key;
+              const isHome = tab.key === "today";
+
+              if (isHome) {
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setTab(tab.key)}
+                    aria-current={isActive ? "page" : undefined}
+                    className={
+                      isActive
+                        ? "-mt-3 rounded-2xl bg-teal-700 py-3 text-xs font-bold text-white shadow-md hover:bg-teal-800 dark:bg-teal-400 dark:text-teal-950"
+                        : "-mt-3 rounded-2xl border border-teal-200 bg-teal-50 py-3 text-xs font-bold text-teal-900 shadow-sm hover:bg-teal-100 dark:border-teal-800 dark:bg-slate-700 dark:text-teal-200"
+                    }
+                  >
+                    {tab.label}
+                  </button>
+                );
+              }
+
               return (
                 <button
                   key={tab.key}
@@ -418,8 +972,8 @@ export default function HouseFlowApp() {
                   aria-current={isActive ? "page" : undefined}
                   className={
                     isActive
-                      ? "rounded-xl bg-teal-100 py-2 text-[11px] font-semibold text-teal-900 dark:bg-teal-950 dark:text-teal-200"
-                      : "rounded-xl py-2 text-[11px] font-semibold text-gray-500 hover:bg-gray-100 dark:text-slate-400 dark:hover:bg-slate-700"
+                      ? "rounded-xl bg-teal-100 py-2 text-[10px] font-semibold text-teal-900 dark:bg-teal-950 dark:text-teal-200"
+                      : "rounded-xl py-2 text-[10px] font-semibold text-gray-500 hover:bg-gray-100 dark:text-slate-400 dark:hover:bg-slate-700"
                   }
                 >
                   {tab.label}
@@ -437,6 +991,14 @@ export default function HouseFlowApp() {
             onClose={() => setQuickAddMode(null)}
             onAddDish={handleAddDish}
             onAddChore={handleAddChore}
+          />
+        )}
+
+        {draftTarget && (
+          <DraftReminderModal
+            target={draftTarget}
+            onClose={() => setDraftTarget(null)}
+            onPostInApp={handlePostInAppReminder}
           />
         )}
       </div>

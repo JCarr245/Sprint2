@@ -49,3 +49,23 @@ Small, 10–30 minute implementation tasks used to build HouseFlow v1 in `app/`,
 ### Task 11: Vitest Unit Tests & Final Production Build Check (20 min) — Done
 - **Satisfies:** `AGENTS.md` Definition of Done (`npm test` and `npm run build` pass).
 - **Work:** Added unit and component tests across `src/__tests__/smoke.test.tsx`, `storage.test.ts`, `tasks4to7.test.tsx`, and `tasks8to10.test.tsx` (13/13 passing) and verified `tsc --noEmit` and `npm run build`.
+
+### Task 12: Supabase Auth, PostgreSQL Schema & Row-Level Security (`Lab 6`) — Done
+- **Satisfies:** `architecture/erd.md`, `architecture/schema.sql`, `architecture/policies.sql`, `US-8`.
+- **Work:** Replaced single-device `localStorage` persistence with Supabase Auth (`AuthScreen.tsx`) and PostgreSQL CRUD (`supabaseData.ts`) protected by `auth.uid()` RLS policies on every table, verified by `supabaseData.test.ts` and `auth.test.tsx`.
+
+### Task 13: GitHub Actions CI & Automated Test Suite (`Lab 7`) — Done
+- **Satisfies:** Continuous integration requirement (automated tests on every push and PR).
+- **Work:** Added `.github/workflows/test.yml` running `tsc --noEmit` and `npm test` (`54` Vitest specs) across `app/`.
+
+### Task 14: Gemini AI Daily Summary, Draft Reminders & Ask the House (`Lab 8`) — Done
+- **Satisfies:** `specs/ai-feature.md`, `specs/ai-eval.csv`, `specs/ai-eval-results.md`.
+- **Work:** Added server-side `/api/ai` (`geminiServer.ts`, `prompts/house-chat.ts`, `aiSchemas.ts`), `TaskSummaryCard.tsx`, `DraftReminderModal.tsx`, `HouseChatCard.tsx`, and a 12-case automated eval (`npm run eval`).
+
+### Task 15: Customizable Weather, Synced Header Address & Room-Grouped Supplies (`Sprint 2`) — Done
+- **Satisfies:** `US-5`, `US-9`.
+- **Work:** Added `/api/weather` Fahrenheit forecasting with Nominatim/Open-Meteo geocoding (`weather.ts`), editable address in `WeatherCard.tsx` synced with the top `<h1>` header, room-grouped supplies (**Kitchen**, **Main Floor Bathroom**, **Basement Bathroom**, **Cleaning Supplies**), and 2-step `Flag Low` → `Flag Out` safety.
+
+### Task 16: Chores Countdowns, Dishwasher Flow, Daily Auto-Reset, Repairs Log & Roommates Tab (`Sprint 2`) — Done
+- **Satisfies:** `US-2`, `US-4`, `US-6`, `US-7`, `US-8`.
+- **Work:** Updated weekly chores with last/next countdowns and `in_progress`-only checklists, added on-demand `Run Dishwasher` banners, added daily auto-reset for the 4 daily checks, added Landlord Contact + Repair History dropdown on Repairs, and added a 5th `Roommates` tab (`RoommatesTab.tsx`) with centered `Home` navigation.
