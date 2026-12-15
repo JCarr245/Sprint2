@@ -11,7 +11,7 @@
 
 | What | Link |
 |---|---|
-| Live app | [https://lab04-cyan.vercel.app](https://lab04-cyan.vercel.app) *(Lab 4 deployment — redeploy from `JCarr245/Sprint2` with Root Directory `app` for Sprint 2 updates)* |
+| Live app | [https://sprint2-umber.vercel.app](https://sprint2-umber.vercel.app) |
 | Requirements | [discovery/requirements.md](discovery/requirements.md) |
 | Spec (Labs 4–8 & Sprint 2) | [specs/v1-spec.md](specs/v1-spec.md) |
 | User stories | [specs/user-stories.md](specs/user-stories.md) |
