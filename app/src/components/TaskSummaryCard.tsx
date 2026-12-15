@@ -103,9 +103,9 @@ export default function TaskSummaryCard({
     >
       <div className="flex items-center justify-between gap-2">
         <div>
-          <h2 className="text-[13px] font-bold">Today &amp; Week Recap</h2>
+          <h2 className="text-[13px] font-bold">AI Daily Summary</h2>
           <p className="text-[11px] text-gray-500 dark:text-slate-400">
-            AI summary of wins today and tasks left this week
+            Recap of wins today and tasks left this week
           </p>
         </div>
         <button

@@ -21,7 +21,7 @@ describe("HouseFlow Tasks 4-7: dishes, garbage night, chores, and weekly rotatio
 
   it("logs dirty dishes and clears them in 1 tap (US-1)", async () => {
     render(<HomePage />);
-    await screen.findByRole("heading", { name: "Maple St. House" });
+    await screen.findByRole("heading", { name: "1018 E Sinto, Spokane, WA" });
 
     fireEvent.click(
       screen.getByRole("button", { name: "+ Log Dirty Dishes or Chore" })
@@ -42,7 +42,7 @@ describe("HouseFlow Tasks 4-7: dishes, garbage night, chores, and weekly rotatio
 
   it("shows garbage night-before reminder when tomorrow is pickup day and marks done (US-3)", async () => {
     render(<HomePage />);
-    await screen.findByRole("heading", { name: "Maple St. House" });
+    await screen.findByRole("heading", { name: "1018 E Sinto, Spokane, WA" });
 
     // Set garbage pickup day to tomorrow
     const tomorrow = ((new Date().getDay() + 1) % 7) as DayOfWeek;
@@ -51,7 +51,7 @@ describe("HouseFlow Tasks 4-7: dishes, garbage night, chores, and weekly rotatio
       target: { value: String(tomorrow) },
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Today" }));
+    fireEvent.click(screen.getByRole("button", { name: "Home" }));
     expect(screen.getByText(/Trash Tonight:/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
@@ -60,7 +60,7 @@ describe("HouseFlow Tasks 4-7: dishes, garbage night, chores, and weekly rotatio
 
   it("adds a chore, cycles its status, and persists across reload via Supabase (US-2)", async () => {
     const { unmount } = render(<HomePage />);
-    await screen.findByRole("heading", { name: "Maple St. House" });
+    await screen.findByRole("heading", { name: "1018 E Sinto, Spokane, WA" });
 
     fireEvent.click(
       screen.getByRole("button", { name: "+ Log Dirty Dishes or Chore" })
@@ -86,7 +86,7 @@ describe("HouseFlow Tasks 4-7: dishes, garbage night, chores, and weekly rotatio
 
     unmount();
     render(<HomePage />);
-    await screen.findByRole("heading", { name: "Maple St. House" });
+    await screen.findByRole("heading", { name: "1018 E Sinto, Spokane, WA" });
 
     fireEvent.click(screen.getByRole("button", { name: "Chores" }));
     const persistedRow = screen.getByText("Wipe microwave").closest("li")!;
@@ -97,7 +97,7 @@ describe("HouseFlow Tasks 4-7: dishes, garbage night, chores, and weekly rotatio
 
   it("advances weekly rotation to the next housemate (US-4)", async () => {
     render(<HomePage />);
-    await screen.findByRole("heading", { name: "Maple St. House" });
+    await screen.findByRole("heading", { name: "1018 E Sinto, Spokane, WA" });
 
     fireEvent.click(screen.getByRole("button", { name: "Chores" }));
     expect(screen.getByText(/Week 1/)).toBeInTheDocument();
@@ -105,8 +105,27 @@ describe("HouseFlow Tasks 4-7: dishes, garbage night, chores, and weekly rotatio
     fireEvent.click(screen.getByRole("button", { name: "Advance Week" }));
     expect(screen.getByText(/Week 2/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Today" }));
-    // Living Room & Hall Vacuum was at rotationIndex 3 (Housemate D); advancing 1 week rotates it to Alex (You)
-    expect(screen.getByText("Living Room & Hall Vacuum")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Home" }));
+    // Clean Floors was at rotationIndex 3 (Housemate D); advancing 1 week rotates it to Alex (You)
+    expect(screen.getByText("Clean Floors")).toBeInTheDocument();
+  });
+
+  it("alerts the house when Run Dishwasher is running and posts an unload reminder when done", async () => {
+    render(<HomePage />);
+    await screen.findByRole("heading", { name: "1018 E Sinto, Spokane, WA" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Chores" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start Dishwasher" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.getByText(/Dishwasher Running:/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cycle Done" }));
+    expect(screen.getByText(/Unload Dishwasher:/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Dishwasher cycle finished — please unload the clean dishes!"
+      )
+    ).toBeInTheDocument();
   });
 });

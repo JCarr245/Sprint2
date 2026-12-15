@@ -6,10 +6,17 @@ import { DraftReminderInput, InAppReminder } from "@/lib/aiSchemas";
 import {
   advanceWeeklyRotation,
   cycleChoreStatus,
+  DISHWASHER_CHORE_TITLE,
   isGarbageNight,
+  resetStaleDailyRules,
+  WEEKLY_HOUSE_CHORES,
 } from "@/lib/logic";
 import { generateUuid } from "@/lib/seed";
 import { getSupabaseClient } from "@/lib/supabaseClient";
+import {
+  DEFAULT_WEATHER_LOCATION,
+  readSavedHouseLocation,
+} from "@/lib/weather";
 import {
   advanceWeeklyRotationInDb,
   clearDishEntry,
@@ -20,10 +27,13 @@ import {
   insertSupplyItemInDb,
   loadUserHouseFlowState,
   markTrashDoneInDb,
+  replaceWeeklyChoresInDb,
   resetUserHouseFlowState,
   updateChoreStatusInDb,
   updateGarbageDayInDb,
+  updateHouseholdNameInDb,
   updateHouseRuleCheckedInDb,
+  updateMemberLabelsInDb,
   updateRepairIssueStatusInDb,
   updateSupplyItemStatusInDb,
   upsertUiPreferences,
@@ -42,14 +52,16 @@ import ChoresTab from "./ChoresTab";
 import DraftReminderModal from "./DraftReminderModal";
 import QuickAddModal from "./QuickAddModal";
 import RepairsTab from "./RepairsTab";
+import RoommatesTab from "./RoommatesTab";
 import SuppliesTab from "./SuppliesTab";
 import TodayTab from "./TodayTab";
 
 const TABS: { key: TabKey; label: string }[] = [
-  { key: "today", label: "Today" },
   { key: "supplies", label: "Supplies" },
   { key: "chores", label: "Chores" },
+  { key: "today", label: "Home" },
   { key: "repairs", label: "Repairs" },
+  { key: "roommates", label: "Roommates" },
 ];
 
 /** Root HouseFlow mobile-first app workspace backed by Supabase Auth & PostgreSQL tables. */
@@ -65,13 +77,22 @@ export default function HouseFlowApp() {
     null
   );
   const [inAppReminders, setInAppReminders] = useState<InAppReminder[]>([]);
+  const [savedWeatherAddress, setSavedWeatherAddress] = useState<string | null>(
+    null
+  );
   const activeLoadUserIdRef = useRef<string | null>(null);
   const loadedUserIdRef = useRef<string | null>(null);
+  const rulesRef = useRef(state?.rules ?? []);
+  rulesRef.current = state?.rules ?? [];
 
   const householdId = state?.household.id;
 
   useEffect(() => {
-    if (!householdId || typeof window === "undefined") return;
+    if (!householdId || typeof window === "undefined") {
+      setSavedWeatherAddress(null);
+      return;
+    }
+    setSavedWeatherAddress(readSavedHouseLocation(householdId)?.address ?? null);
     try {
       const saved = window.localStorage.getItem(
         `houseflow_in_app_reminders_${householdId}`
@@ -109,7 +130,8 @@ export default function HouseFlowApp() {
   function handlePostInAppReminder(
     message: string,
     targetLabel: string,
-    itemTitle: string
+    itemTitle: string,
+    stayOnCurrentTab = false
   ) {
     if (!state) return;
     const entry: InAppReminder = {
@@ -121,7 +143,7 @@ export default function HouseFlowApp() {
       createdAt: new Date().toISOString(),
     };
     saveInAppReminders([entry, ...inAppReminders]);
-    if (state.preferences.activeTab !== "today") {
+    if (!stayOnCurrentTab && state.preferences.activeTab !== "today") {
       setTab("today");
     }
   }
@@ -209,6 +231,45 @@ export default function HouseFlowApp() {
     document.documentElement.classList.toggle("dark", Boolean(isDarkTheme));
   }, [state?.preferences.theme]);
 
+  useEffect(() => {
+    if (!client || !householdId) return;
+
+    function resetIfNewDay() {
+      const currentRules = rulesRef.current;
+      if (currentRules.length === 0) return;
+      const { rules: nextRules, resetIds } = resetStaleDailyRules(currentRules);
+      if (resetIds.length === 0) return;
+
+      const resetSet = new Set(resetIds);
+      setState((prev) => (prev ? { ...prev, rules: nextRules } : prev));
+      for (const rule of nextRules) {
+        if (resetSet.has(rule.id)) {
+          runSync(() =>
+            updateHouseRuleCheckedInDb(
+              client!,
+              rule.id,
+              false,
+              rule.lastCheckedAt
+            )
+          );
+        }
+      }
+    }
+
+    const intervalId = window.setInterval(resetIfNewDay, 60_000);
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") resetIfNewDay();
+    };
+    window.addEventListener("focus", resetIfNewDay);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", resetIfNewDay);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [client, householdId]);
+
   function runSync(task: () => Promise<void>) {
     void task().catch((err) => {
       setSyncError(
@@ -270,6 +331,11 @@ export default function HouseFlowApp() {
 
   const activeUser = user;
   const { household, preferences, dishes, chores, supplies, repairs, rules } = state;
+  const headerAddress =
+    savedWeatherAddress ??
+    (household.name && household.name !== "Maple St. House"
+      ? household.name
+      : DEFAULT_WEATHER_LOCATION.address);
   const activeTab = preferences.activeTab;
   const isDark = preferences.theme === "dark";
   const nowMs = Date.now() + preferences.simulatedHoursOffset * 60 * 60 * 1000;
@@ -384,12 +450,33 @@ export default function HouseFlowApp() {
     runSync(() =>
       updateChoreStatusInDb(client!, choreId, nextStatus, nextCompletedAt)
     );
+
+    if (
+      targetChore.title.trim().toLowerCase() ===
+      DISHWASHER_CHORE_TITLE.toLowerCase()
+    ) {
+      if (nextStatus === "completed") {
+        handlePostInAppReminder(
+          "Dishwasher cycle finished — please unload the clean dishes!",
+          "House",
+          DISHWASHER_CHORE_TITLE,
+          true
+        );
+      } else if (nextStatus === "open") {
+        saveInAppReminders(
+          inAppReminders.filter(
+            (r) => r.itemTitle !== DISHWASHER_CHORE_TITLE
+          )
+        );
+      }
+    }
   }
 
   function handleAddChore(
     title: string,
     area: ChoreArea,
-    assignedToLabel: string
+    assignedToLabel: string,
+    options?: { isWeeklyRotation?: boolean; rotationIndex?: number }
   ) {
     const newChore = {
       id: generateUuid(),
@@ -398,14 +485,46 @@ export default function HouseFlowApp() {
       area,
       status: "open" as const,
       assignedToLabel,
-      isWeeklyRotation: false,
-      rotationIndex: 0,
+      isWeeklyRotation: options?.isWeeklyRotation ?? false,
+      rotationIndex: options?.rotationIndex ?? 0,
       completedAt: null,
     };
     setState((prev) =>
       prev ? { ...prev, chores: [newChore, ...prev.chores] } : prev
     );
     runSync(() => insertChoreInDb(client!, activeUser.id, newChore));
+  }
+
+  function handleSyncStandardWeeklyChores() {
+    const nextWeekly = WEEKLY_HOUSE_CHORES.map((template) => {
+      const idx =
+        household.memberLabels.length > 0
+          ? template.rotationIndex % household.memberLabels.length
+          : 0;
+      return {
+        id: generateUuid(),
+        householdId: household.id,
+        title: template.title,
+        area: template.area,
+        status: "open" as const,
+        assignedToLabel: household.memberLabels[idx] ?? "Housemate",
+        isWeeklyRotation: true,
+        rotationIndex: idx,
+        completedAt: null,
+      };
+    });
+
+    setState((prev) => {
+      if (!prev) return prev;
+      const customChores = prev.chores.filter((c) => !c.isWeeklyRotation);
+      return {
+        ...prev,
+        chores: [...nextWeekly, ...customChores],
+      };
+    });
+    runSync(() =>
+      replaceWeeklyChoresInDb(client!, activeUser.id, household.id, nextWeekly)
+    );
   }
 
   function handleAdvanceWeek() {
@@ -574,6 +693,78 @@ export default function HouseFlowApp() {
     }));
   }
 
+  function handleAddRoommate(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const nextLabels = [...household.memberLabels, trimmed];
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, memberLabels: nextLabels },
+          }
+        : prev
+    );
+    runSync(() => updateMemberLabelsInDb(client!, household.id, nextLabels));
+  }
+
+  function handleRenameRoommate(oldName: string, newName: string) {
+    const trimmed = newName.trim();
+    if (!trimmed || oldName === trimmed) return;
+    const nextLabels = household.memberLabels.map((label) =>
+      label === oldName ? trimmed : label
+    );
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, memberLabels: nextLabels },
+            chores: prev.chores.map((c) =>
+              c.assignedToLabel === oldName
+                ? { ...c, assignedToLabel: trimmed }
+                : c
+            ),
+          }
+        : prev
+    );
+    runSync(() => updateMemberLabelsInDb(client!, household.id, nextLabels));
+    if (preferences.activeMemberLabel === oldName) {
+      setActiveMember(trimmed);
+    }
+  }
+
+  function handleRemoveRoommate(name: string) {
+    if (household.memberLabels.length <= 1) return;
+    const nextLabels = household.memberLabels.filter((label) => label !== name);
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, memberLabels: nextLabels },
+          }
+        : prev
+    );
+    runSync(() => updateMemberLabelsInDb(client!, household.id, nextLabels));
+    if (preferences.activeMemberLabel === name && nextLabels[0]) {
+      setActiveMember(nextLabels[0]);
+    }
+  }
+
+  function handleHouseAddressChange(nextAddress: string) {
+    const trimmed = nextAddress.trim();
+    if (!trimmed) return;
+    setSavedWeatherAddress(trimmed);
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            household: { ...prev.household, name: trimmed },
+          }
+        : prev
+    );
+    runSync(() => updateHouseholdNameInDb(client!, household.id, trimmed));
+  }
+
   function handleResetSampleData() {
     setLoadingData(true);
     setSyncError(null);
@@ -601,8 +792,10 @@ export default function HouseFlowApp() {
         <div className="mx-auto flex min-h-[640px] max-w-[390px] flex-col overflow-hidden rounded-[28px] border border-gray-200 bg-gray-50 shadow-lg dark:border-slate-700 dark:bg-slate-900">
           {/* App Header */}
           <header className="flex items-center justify-between gap-2 border-b border-gray-200 bg-white px-4 py-3.5 dark:border-slate-700 dark:bg-slate-800">
-            <div>
-              <h1 className="text-base font-bold">{household.name}</h1>
+            <div className="min-w-0">
+              <h1 className="truncate text-base font-bold" title={headerAddress}>
+                {headerAddress}
+              </h1>
               <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-slate-400">
                 <span>Invite: {household.inviteCode}</span>
                 <span>·</span>
@@ -628,7 +821,7 @@ export default function HouseFlowApp() {
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
                 onClick={toggleTheme}
@@ -666,7 +859,8 @@ export default function HouseFlowApp() {
           <main className="flex-1 p-3.5">
             {activeTab === "today" && (
               <TodayTab
-                householdName={household.name}
+                householdId={household.id}
+                householdName={headerAddress}
                 dishes={dishes}
                 chores={chores}
                 supplies={supplies}
@@ -688,6 +882,7 @@ export default function HouseFlowApp() {
                 onOpenQuickAdd={(mode) => setQuickAddMode(mode)}
                 onDraftReminder={(target) => setDraftTarget(target)}
                 onDismissInAppReminder={handleDismissInAppReminder}
+                onHouseAddressChange={handleHouseAddressChange}
               />
             )}
 
@@ -706,15 +901,18 @@ export default function HouseFlowApp() {
                 memberLabels={household.memberLabels}
                 weekNumber={state.weekNumber}
                 garbageDay={household.garbageDay}
+                nowMs={nowMs}
                 onCycleChore={handleCycleChore}
                 onAdvanceWeek={handleAdvanceWeek}
                 onChangeGarbageDay={handleChangeGarbageDay}
                 onOpenAddChore={() => setQuickAddMode("chore")}
+                onSyncStandardWeeklyChores={handleSyncStandardWeeklyChores}
               />
             )}
 
             {activeTab === "repairs" && (
               <RepairsTab
+                householdId={household.id}
                 repairs={repairs}
                 simulatedHoursOffset={preferences.simulatedHoursOffset}
                 forceGarbageEve={preferences.forceGarbageEve}
@@ -725,15 +923,47 @@ export default function HouseFlowApp() {
                 onResetSampleData={handleResetSampleData}
               />
             )}
+
+            {activeTab === "roommates" && (
+              <RoommatesTab
+                householdId={household.id}
+                memberLabels={household.memberLabels}
+                activeMemberLabel={preferences.activeMemberLabel}
+                onAddRoommate={handleAddRoommate}
+                onRenameRoommate={handleRenameRoommate}
+                onRemoveRoommate={handleRemoveRoommate}
+                onSelectActiveMember={setActiveMember}
+              />
+            )}
           </main>
 
-          {/* Bottom 4-Tab Bar */}
+          {/* Bottom 5-Tab Bar with centered big Home button */}
           <nav
             aria-label="Primary tabs"
-            className="grid grid-cols-4 gap-1 border-t border-gray-200 bg-white px-1.5 pb-2.5 pt-1.5 dark:border-slate-700 dark:bg-slate-800"
+            className="grid grid-cols-[1fr_1fr_1.35fr_1fr_1fr] items-end gap-1 border-t border-gray-200 bg-white px-1.5 pb-2.5 pt-2 dark:border-slate-700 dark:bg-slate-800"
           >
             {TABS.map((tab) => {
               const isActive = activeTab === tab.key;
+              const isHome = tab.key === "today";
+
+              if (isHome) {
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setTab(tab.key)}
+                    aria-current={isActive ? "page" : undefined}
+                    className={
+                      isActive
+                        ? "-mt-3 rounded-2xl bg-teal-700 py-3 text-xs font-bold text-white shadow-md hover:bg-teal-800 dark:bg-teal-400 dark:text-teal-950"
+                        : "-mt-3 rounded-2xl border border-teal-200 bg-teal-50 py-3 text-xs font-bold text-teal-900 shadow-sm hover:bg-teal-100 dark:border-teal-800 dark:bg-slate-700 dark:text-teal-200"
+                    }
+                  >
+                    {tab.label}
+                  </button>
+                );
+              }
+
               return (
                 <button
                   key={tab.key}
@@ -742,8 +972,8 @@ export default function HouseFlowApp() {
                   aria-current={isActive ? "page" : undefined}
                   className={
                     isActive
-                      ? "rounded-xl bg-teal-100 py-2 text-[11px] font-semibold text-teal-900 dark:bg-teal-950 dark:text-teal-200"
-                      : "rounded-xl py-2 text-[11px] font-semibold text-gray-500 hover:bg-gray-100 dark:text-slate-400 dark:hover:bg-slate-700"
+                      ? "rounded-xl bg-teal-100 py-2 text-[10px] font-semibold text-teal-900 dark:bg-teal-950 dark:text-teal-200"
+                      : "rounded-xl py-2 text-[10px] font-semibold text-gray-500 hover:bg-gray-100 dark:text-slate-400 dark:hover:bg-slate-700"
                   }
                 >
                   {tab.label}

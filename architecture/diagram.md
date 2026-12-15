@@ -1,87 +1,63 @@
-# HouseFlow Architecture Diagrams
+# HouseFlow Architecture Diagram
 
-These diagrams show how **HouseFlow** is structured today (Lab 04 / v1) and how it will evolve once you connect **Supabase** in Lab 6.
-
----
-
-## 1. Current Architecture (HouseFlow v1 — Today)
-
-Right now, **Vercel** hosts the Next.js app and sends the initial HTML page and JavaScript/CSS files to the user's browser. After the page loads, everything interactive—and all saved household data—lives inside the user's own browser via `localStorage`. There is no backend API or shared database yet.
-
-```mermaid
-flowchart TB
-    subgraph Browser["User's Browser (Phone or Laptop)"]
-        UI["React Client UI (HouseFlowApp, Tabs, QuickAddModal, StatusPill)"]
-        Logic["Client Logic and Types (logic.ts, types.ts)"]
-        Storage["Storage Helper (storage.ts)"]
-        LocalDB[("Browser localStorage (houseflow_v1_state)")]
-
-        UI -- "Calculate reminders and rotations" --> Logic
-        Logic -- "Return computed status and dates" --> UI
-        UI -- "loadState() on load / saveState() on edit" --> Storage
-        Storage -- "Write JSON string" --> LocalDB
-        LocalDB -- "Return saved JSON or null" --> Storage
-    end
-
-    subgraph Vercel["Vercel (External Hosting Service)"]
-        NextServer["Next.js Server Components (layout.tsx, page.tsx)"]
-        Bundle["Static JS Bundle and Tailwind CSS (globals.css)"]
-    end
-
-    UI -- "1. HTTP GET / request" --> NextServer
-    NextServer -- "2. Response: initial HTML shell" --> UI
-    Bundle -- "3. Response: browser JS and CSS" --> UI
-```
-
-### Key Takeaways (Today)
-- **External services:** Only **Vercel** (hosts the deployed site at `lab04-cyan.vercel.app` and serves Next.js pages and static assets).
-- **Server code:** Only `src/app/layout.tsx` and `src/app/page.tsx` run on the server to build the initial HTML shell.
-- **Data storage:** Everything in `HouseFlowState` (`household`, `dishes`, `chores`, `supplies`, `repairs`, `rules`, `preferences`) is stored locally in `window.localStorage` (`houseflow_v1_state`), so data stays on one device only.
+This diagram shows how **HouseFlow** is architected today across the Next.js App Router frontend, server API routes (`/api/weather` and `/api/ai`), Supabase Auth + PostgreSQL with Row-Level Security (RLS) on every table, and external Gemini / Open-Meteo / Nominatim services.
 
 ---
 
-## 2. Planned Architecture After Lab 6 (With Supabase)
-
-In **Lab 6**, shared household data and user sign-in move from browser `localStorage` into **Supabase** (a hosted PostgreSQL database, authentication service, and real-time sync engine). That lets multiple housemates on different devices share the same household wall in real time.
+## Current System Architecture (Labs 4–8 & Sprint 2)
 
 ```mermaid
 flowchart TB
-    subgraph Browsers["Housemates' Browsers (Multiple Phones and Laptops)"]
-        ClientUI["React Client UI (HouseFlowApp, Tabs, QuickAddModal)"]
-        LocalPrefs[("Browser localStorage (local UI theme and active tab only)")]
-        ClientUI -- "Read and save local UI preferences" --> LocalPrefs
-        LocalPrefs -- "Return theme and tab choice" --> ClientUI
+    subgraph Browser["Housemate Browser (Phone or Laptop)"]
+        UI["React Client UI (HouseFlowApp, Home/TodayTab, SuppliesTab, ChoresTab, RepairsTab, RoommatesTab, AuthScreen)"]
+        Logic["Client Logic and Validation (logic.ts, aiClient.ts, types.ts)"]
+        LocalPrefs[("Browser localStorage (house address, roommate phones, landlord contact, in-app reminders, last daily check reset date)")]
+
+        UI -- "Compute rotations, countdowns, and daily reset" --> Logic
+        UI -- "Read and save local household settings" --> LocalPrefs
+        LocalPrefs -- "Return cached settings" --> UI
     end
 
-    subgraph Vercel["Vercel (External Hosting and Next.js Server)"]
-        NextPages["Next.js Server Components (layout.tsx, page.tsx)"]
-        ServerAPI["Next.js API Routes / Server Actions (src/app/api/)"]
+    subgraph NextServer["Next.js App Server (Vercel / Local Node)"]
+        NextPages["Next.js App Router Pages (layout.tsx, page.tsx)"]
+        WeatherAPI["GET /api/weather (route.ts, weather.ts)"]
+        AIAPI["POST /api/ai (route.ts, geminiServer.ts, prompts/house-chat.ts)"]
     end
 
-    subgraph Supabase["Supabase (External Database, Auth, and Realtime)"]
-        Auth["Supabase Auth (Sign-in and user sessions)"]
-        Postgres[("PostgreSQL Database (households, dishes, chores, supplies, repairs, rules + RLS)")]
-        Realtime["Supabase Realtime (Live sync across roommates)"]
+    subgraph Supabase["Supabase (Auth and PostgreSQL + RLS)"]
+        Auth["Supabase Auth (Email/password and magic-link JWT sessions)"]
+        Postgres[("PostgreSQL Database (households, housemates, dish_entries, chores, supply_items, repair_issues, house_rules, reminders, ui_preferences + RLS)")]
     end
 
-    ClientUI -- "1. HTTP GET / request" --> NextPages
-    NextPages -- "2. Response: HTML shell and JS/CSS bundle" --> ClientUI
+    subgraph ExternalAPIs["External Services (Server-Side Only)"]
+        Nominatim["OpenStreetMap Nominatim + Open-Meteo Geocoding"]
+        OpenMeteo["Open-Meteo Forecast API (Fahrenheit hourly weather)"]
+        Gemini["Google Gemini API (gemini-3.5-flash-lite)"]
+    end
 
-    ClientUI -- "3. Sign-in / session check request" --> Auth
-    Auth -- "4. Auth session / JWT response" --> ClientUI
+    UI -- "1. HTTP GET / request" --> NextPages
+    NextPages -- "2. HTML shell and JS/CSS bundle" --> UI
 
-    ClientUI -- "5. HTTPS GET / POST / PATCH data request" --> ServerAPI
-    ServerAPI -- "6. JSON response (saved chores, dishes, supplies, repairs)" --> ClientUI
+    UI -- "3. Sign-in and session JWT" --> Auth
+    Auth -- "4. Authenticated user session" --> UI
 
-    ServerAPI -- "7. Authenticated SQL queries (enforced by RLS)" --> Postgres
-    Postgres -- "8. Query rows response" --> ServerAPI
+    UI -- "5. Authenticated CRUD (supabaseData.ts, enforced by RLS)" --> Postgres
+    Postgres -- "6. Household rows scoped to auth.uid()" --> UI
 
-    Postgres -- "9. Broadcast row changes" --> Realtime
-    Realtime -- "10. WebSocket push update to all housemates" --> ClientUI
+    UI -- "7. GET /api/weather?address=... or ?lat=&lon=" --> WeatherAPI
+    WeatherAPI -- "8. Geocode street address" --> Nominatim
+    WeatherAPI -- "9. Fetch Fahrenheit forecast" --> OpenMeteo
+    WeatherAPI -- "10. JSON forecast + resolvedLocation" --> UI
+
+    UI -- "11. POST /api/ai (summary, reminder draft, Ask the House)" --> AIAPI
+    AIAPI -- "12. Structured prompt + Zod-validated JSON" --> Gemini
+    AIAPI -- "13. Grounded JSON response" --> UI
 ```
 
-### What Changes in Lab 6
-- **Shared Database (Supabase PostgreSQL):** Dishes, chores, supplies, repairs, and house rules live in real database tables instead of one browser's `localStorage`, protected by **RLS** (Row Level Security) so housemates only see their own household.
-- **Authentication (Supabase Auth):** Replaces the v1 simulated member dropdown (`activeMemberLabel`) with real sign-in and household invite codes.
-- **Server API Layer (Vercel / Next.js):** Handles requests between the browser and Supabase, validating input and returning JSON responses.
-- **Live Sync (Supabase Realtime):** When one roommate clears dishes or logs a repair, other roommates see the update automatically without refreshing.
+### Architecture Highlights
+- **Client & Mobile-First UI (`app/src/components/`):** 5-tab navigation (`Supplies`, `Chores`, centered `Home`, `Repairs`, `Roommates`) with top header address synced to the active weather location, Light/Dark mode toggle, and household member switcher.
+- **Supabase PostgreSQL + RLS (`architecture/schema.sql`, `architecture/policies.sql`, `app/src/lib/supabaseData.ts`):** Stores households, dishes, chores, supplies, repairs, daily house rules, and UI preferences in PostgreSQL with `auth.uid()` Row-Level Security (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) on every table.
+- **Server-Side API Proxies (`app/src/app/api/`):**
+  - `/api/weather` geocodes user-entered addresses (Nominatim + Open-Meteo geocoding fallback) and proxies Fahrenheit forecasts from Open-Meteo without exposing client location logic.
+  - `/api/ai` builds grounded house-state prompts (`app/prompts/house-chat.ts`) and calls Google Gemini (`GEMINI_API_KEY` stays server-only) with Zod schema validation (`app/src/lib/aiSchemas.ts`).
+- **Automated Testing & CI (`.github/workflows/test.yml`):** GitHub Actions runs Vitest (`54` tests across `13` test files) and TypeScript checks on every push and pull request.

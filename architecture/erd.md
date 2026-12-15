@@ -108,7 +108,7 @@ erDiagram
         uuid user_id FK "User who owns these UI settings"
         uuid household_id FK "Optional current household"
         text theme "light or dark"
-        text active_tab "today, supplies, chores, or repairs"
+        text active_tab "today, supplies, chores, repairs, or roommates"
         text active_member_label "v1 simulated housemate switcher"
         int simulated_hours_offset "v1 testing time offset"
         boolean force_garbage_eve "v1 testing garbage eve toggle"

@@ -6,7 +6,7 @@ export type SupplyStatus = "stocked" | "low" | "out";
 
 export type RepairStatus = "reported" | "fixed";
 
-export type TabKey = "today" | "supplies" | "chores" | "repairs";
+export type TabKey = "today" | "supplies" | "chores" | "repairs" | "roommates";
 
 export type ThemeMode = "light" | "dark";
 

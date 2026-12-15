@@ -47,7 +47,7 @@ describe("HouseFlow Email Sign-In & Auth Gate", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign In with Email" }));
 
     expect(
-      await screen.findByRole("heading", { name: "Maple St. House" })
+      await screen.findByRole("heading", { name: "1018 E Sinto, Spokane, WA" })
     ).toBeInTheDocument();
     expect(screen.queryByText("alex@example.test")).not.toBeInTheDocument();
 

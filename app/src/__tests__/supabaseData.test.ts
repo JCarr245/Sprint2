@@ -51,10 +51,10 @@ describe("HouseFlow Supabase client, persistence, and domain logic", () => {
     const mock = createMockSupabase(user);
 
     const initial = await loadUserHouseFlowState(mock.client, user.id);
-    expect(initial.household.name).toBe("Maple St. House");
+    expect(initial.household.name).toBe("1018 E Sinto, Spokane, WA");
     expect(mock.tables.households).toHaveLength(1);
-    expect(mock.tables.chores).toHaveLength(4);
-    expect(mock.tables.supply_items).toHaveLength(4);
+    expect(mock.tables.chores).toHaveLength(7);
+    expect(mock.tables.supply_items).toHaveLength(15);
 
     await upsertUiPreferences(mock.client, user.id, initial.household.id, {
       ...initial.preferences,
@@ -78,6 +78,129 @@ describe("HouseFlow Supabase client, persistence, and domain logic", () => {
     const reset = await resetUserHouseFlowState(mock.client, user.id);
     expect(reset.preferences.theme).toBe("light");
     expect(reset.dishes.some((d) => d.description === "Blender pitcher")).toBe(false);
+  });
+
+  it("migrates legacy weekly chore names (such as Bathroom Scrub & Vanity) to the 4 condensed chores on load", async () => {
+    const user = createTestUser();
+    const mock = createMockSupabase(user);
+    const initial = await loadUserHouseFlowState(mock.client, user.id);
+
+    await mock.client
+      .from("chores")
+      .delete()
+      .eq("household_id", initial.household.id);
+    await mock.client.from("chores").insert([
+      {
+        id: "55555555-5555-4555-8555-555555555511",
+        household_id: initial.household.id,
+        user_id: user.id,
+        title: "Bathroom Scrub & Vanity",
+        area: "bathroom",
+        status: "completed",
+        assigned_to_label: "Housemate C",
+        is_weekly_rotation: true,
+        rotation_index: 2,
+        completed_at: "2026-12-14T10:00:00.000Z",
+      },
+      {
+        id: "55555555-5555-4555-8555-555555555512",
+        household_id: initial.household.id,
+        user_id: user.id,
+        title: "Living Room & Hall Vacuum",
+        area: "living",
+        status: "open",
+        assigned_to_label: "Housemate D",
+        is_weekly_rotation: true,
+        rotation_index: 3,
+        completed_at: null,
+      },
+      {
+        id: "55555555-5555-4555-8555-555555555513",
+        household_id: initial.household.id,
+        user_id: user.id,
+        title: "Sweep Porch",
+        area: "exterior",
+        status: "open",
+        assigned_to_label: "Alex (You)",
+        is_weekly_rotation: true,
+        rotation_index: 0,
+        completed_at: null,
+      },
+    ]);
+
+    await mock.client
+      .from("house_rules")
+      .delete()
+      .eq("household_id", initial.household.id);
+    await mock.client.from("house_rules").insert([
+      {
+        id: "88888888-8888-4888-8888-888888888811",
+        household_id: initial.household.id,
+        user_id: user.id,
+        title: "Hallway lights off by 11:00 PM",
+        subtitle: "Nightly check",
+        checked: true,
+        last_checked_at: "2026-12-14T22:00:00.000Z",
+      },
+      {
+        id: "88888888-8888-4888-8888-888888888812",
+        household_id: initial.household.id,
+        user_id: user.id,
+        title: "Dishes cleared within 2 hours",
+        subtitle: "Kitchen agreement",
+        checked: false,
+        last_checked_at: null,
+      },
+    ]);
+
+    const migrated = await loadUserHouseFlowState(mock.client, user.id);
+    const titles = migrated.chores.map((c) => c.title);
+    expect(titles).toEqual([
+      "Wipe Down Kitchen",
+      "Clean Main Floor Bathroom",
+      "Clean Basement Bathroom",
+      "Clean Floors",
+      "Wipe Down Surfaces",
+      "Take Out Garbage (Sundays)",
+      "Run Dishwasher",
+    ]);
+    expect(titles).not.toContain("Bathroom Scrub & Vanity");
+    expect(titles).not.toContain("Sweep Porch");
+
+    const bathroomsChore = migrated.chores.find(
+      (c) => c.title === "Clean Main Floor Bathroom"
+    );
+    expect(bathroomsChore?.status).toBe("completed");
+    expect(bathroomsChore?.completedAt).toBe("2026-12-14T10:00:00.000Z");
+
+    expect(migrated.rules.map((r) => r.title)).toEqual([
+      "Light check",
+      "Door check",
+      "Clean up any leftover trash",
+      "Rinse any dishes in sink",
+    ]);
+    // Yesterday's checked rule (2026-12-14) should be auto-reset to false on load
+    expect(migrated.rules[0].checked).toBe(false);
+    expect(migrated.rules[0].lastCheckedAt).toBe("2026-12-14T22:00:00.000Z");
+  });
+
+  it("resets yesterday's checked daily rules automatically on load while keeping today's", async () => {
+    const user = createTestUser();
+    const mock = createMockSupabase(user);
+    const initial = await loadUserHouseFlowState(mock.client, user.id);
+
+    const yesterdayIso = new Date(Date.now() - 36 * 60 * 60 * 1000).toISOString();
+    const lightRule = initial.rules.find((r) => r.title === "Light check")!;
+    const doorRule = initial.rules.find((r) => r.title === "Door check")!;
+
+    await mock.client
+      .from("house_rules")
+      .update({ checked: true, last_checked_at: yesterdayIso })
+      .eq("id", lightRule.id);
+
+    const reloaded = await loadUserHouseFlowState(mock.client, user.id);
+    expect(reloaded.rules.find((r) => r.id === lightRule.id)?.checked).toBe(false);
+    expect(reloaded.rules.find((r) => r.id === doorRule.id)?.checked).toBe(true);
   });
 
   it("activates dish reminder after 2 hours when uncleaned and cancels when cleared", () => {

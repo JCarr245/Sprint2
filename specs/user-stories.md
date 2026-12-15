@@ -75,14 +75,14 @@ This document captures the user stories and testable acceptance criteria for **H
 **Priority:** Must Have
 
 > **As an** off-campus student housemate,  
-> **I want** weekly reminders to clean specific parts of the house—including kitchen/fridge upkeep, bathroom cleaning, living areas, and exterior/seasonal tasks—cycled automatically through everyone in the house,  
-> **so that** indoor and outdoor maintenance responsibilities are distributed fairly without anyone manually reassigning chores every week.
+> **I want** weekly reminders to clean specific parts of the house—kitchen, main floor bathroom, basement bathroom, floors, and living-space surfaces—with countdowns and checklists when working on a task,  
+> **so that** maintenance responsibilities stay organized without anyone manually reassigning chores every week.
 
 **Acceptance Criteria:**
-- [ ] A household can define recurring weekly cleaning areas covering indoor and outdoor maintenance (e.g., *Kitchen, Microwave & Fridge Cleanout*, *Bathroom Scrub & Vanity*, *Living Room & Hallway Vacuum*, *Porch, Yard & Seasonal Snow/Leaves*).
-- [ ] Each week, area assignments automatically cycle to the next housemate in the rotation.
-- [ ] **WHEN** the weekly cleaning cycle triggers, each housemate receives a weekly reminder for their currently assigned part of the house (`US-0`).
-- [ ] Marking a weekly area chore `completed` updates the household hub in **under 1 second** (`NFR-3`).
+- [x] Recurring weekly chores cover *Wipe Down Kitchen*, *Clean Main Floor Bathroom*, *Clean Basement Bathroom*, *Clean Floors* (sweep, mop, vacuum), *Wipe Down Surfaces* (dining & coffee tables), and *Take Out Garbage (Sundays)*.
+- [x] Each weekly chore displays a countdown of when it was last cleaned and when the next weekly cleaning is due, plus an expandable checklist shown while `in_progress`.
+- [x] An on-demand *Run Dishwasher* chore sits outside weekly rotation, alerting the house while running and prompting to unload when finished.
+- [x] Weekly assignments cycle through roommates via `Advance Week`.
 
 ---
 
@@ -90,57 +90,56 @@ This document captures the user stories and testable acceptance criteria for **H
 **Priority:** Must Have
 
 > **As an** off-campus student housemate,  
-> **I want to** see which shared household consumables are stocked, running low, or out (such as dish soap, trash bags, toilet paper, and paper towels) and flag items with one tap,  
+> **I want to** see supplies organized by room (`Kitchen`, `Main Floor Bathroom`, `Basement Bathroom`, `Cleaning Supplies`) and flag items low before marking them out,  
 > **so that** we don't run out of essentials mid-week or end up buying duplicates.
 
 **Acceptance Criteria:**
-- [ ] The mobile hub includes a **Supplies & Restock** section showing essential shared items (`dish soap`, `trash bags`, `toilet paper`, `paper towels`, cleaning spray) with a status of `stocked`, `low`, or `out`.
-- [ ] Any housemate can flag an item as `low` or `out` in **under 3 taps** on mobile (`NFR-2`).
-- [ ] A housemate who picks up an item can tap **Restocked** (1 tap) to reset its status to `stocked` and record who restocked it.
-- [ ] Supply status changes sync across all housemates' phones in **under 1 second** (`NFR-3`).
+- [x] Supplies are organized across **Kitchen**, **Main Floor Bathroom**, **Basement Bathroom**, and **Cleaning Supplies** (including Paper Towels, Toilet Paper, Hand Soap, Dish Soap, Dishwasher Pods, Swiffer Pads, Clorox Wipes, Windex, etc.) with `Stocked`, `Low`, and `Out` summary counts.
+- [x] **Flag Out** becomes available only after an item has been flagged **Low**, and **Restocked** returns it to `stocked`.
+- [x] Supply status changes persist to Supabase across sessions.
 
 ---
 
-### US-6: Repairs & Landlord Maintenance Issue Log (`FR-6`)
+### US-6: Repairs, Landlord Contact & Repair History (`FR-6`)
 **Priority:** Should Have
 
 > **As an** off-campus student housemate,  
-> **I want to** log broken fixtures or minor house repair needs (such as a leaky sink, broken appliance, or burned-out porch bulb) and track whether they have been reported to the landlord or fixed,  
-> **so that** maintenance issues don't get forgotten or reported twice by different roommates.
+> **I want** the landlord's phone number at the top of Repairs, an inline form that logs issues with date/time, and a collapsible repair history of resolved issues,  
+> **so that** maintenance issues don't get forgotten or reported twice.
 
 **Acceptance Criteria:**
-- [ ] A housemate can log a repair issue with a short description, room/location, and status (`open`, `reported_to_landlord`, or `fixed`).
-- [ ] Housemates can see all open/reported issues at a glance so no one duplicates a text or email to the landlord.
-- [ ] Any housemate can update an issue's status (e.g., `open` → `reported_to_landlord` → `fixed`) in **under 3 taps** (`NFR-2`).
+- [x] A **Landlord Contact** card sits at the top of `Repairs` to store and dial the landlord's phone number.
+- [x] Housemates can log a repair issue inline with description, location, and timestamp, keeping open issues visible until marked **Fixed**.
+- [x] A collapsible **Repair History** dropdown lists resolved fixes with reported and fixed timestamps.
 
 ---
 
-### US-7: House Rules & Nightly Checklist (`FR-7`)
+### US-7: Daily House Checks with Auto-Reset (`FR-7`)
 **Priority:** Must Have
 
 > **As an** off-campus student housemate,  
-> **I want to** maintain a shared checklist of simple house rules (such as hallway lights off by 11:00 PM, dishes cleared within 2 hours, and weekly fridge cleanouts),  
-> **so that** all roommates share clear expectations around nighttime lighting, kitchen upkeep, and house security without repeating reminders in person.
+> **I want** four core daily checks (`Light check`, `Door check`, `Clean up leftover trash`, `Rinse any dishes in sink`) that automatically reset each new day,  
+> **so that** evening checks start fresh every day without manual unchecking.
 
 **Acceptance Criteria:**
-- [ ] Housemates can view the shared list of active house rules (including *"Hallway lights off by 11 PM"*, *"Dishes cleared within 2 hours"*, and *"Fridge cleanout before trash night"*).
-- [ ] Verified housemates can add, edit, or check off nightly/daily confirmations in **under 3 taps** (`NFR-2`).
-- [ ] Rule updates and check-offs persist in the database and sync to all household members in **under 1 second** (`NFR-3`).
+- [x] Housemates can toggle daily checks in 1 tap and add custom checks on **Home**.
+- [x] Checked rules automatically reset when a new local calendar day begins.
+- [x] Rule updates and check-offs persist in Supabase.
 
 ---
 
-### US-8: Verified Household Access and Privacy (`NFR-1`, `NFR-4`)
+### US-8: Verified Household Access, Roommates & Address Weather (`NFR-1`, `NFR-4`)
 **Priority:** Must Have (Prerequisite)
 
 > **As an** off-campus student housemate,  
-> **I want** access to our household board restricted to verified roommates via sign-in and a household invite code or link,  
-> **so that** strangers cannot view or modify our home's routines and no personal contact details are exposed publicly.
+> **I want** verified access with Row-Level Security, a Roommates directory tab with phone numbers, and customizable house address weather synced with the app header,  
+> **so that** our household hub reflects our real housemates, real house address, and local forecast securely.
 
 **Acceptance Criteria:**
-- [ ] Unauthenticated visitors cannot read or write any household dishes, chores, supplies, repairs, reminders, or house rules (`NFR-4`).
-- [ ] An authenticated user can create a household or join an existing one using a household invite code / authenticated invite link.
-- [ ] Database row-level security enforces that users only see and edit records belonging to their own household.
-- [ ] The UI displays only household display labels/initials/roles and never exposes real personal emails, phone numbers, or student IDs publicly (`NFR-1`).
+- [x] Supabase Auth + Row-Level Security enforce per-user ownership on all tables (`architecture/policies.sql`).
+- [x] A **Roommates** tab (5th tab with centered **Home** button) lets housemates add, edit, rename, and remove roommate names and phone numbers.
+- [x] Housemates can edit the house address in the **Home** weather card; Open-Meteo Fahrenheit weather and the top header address both update to match.
+- [x] An AI assistant (`Ask the House`, `AI Daily Summary`, and `Remind` drafts) provides grounded household answers backed by a 12-case evaluation (`specs/ai-eval-results.md`).
 
 ---
 

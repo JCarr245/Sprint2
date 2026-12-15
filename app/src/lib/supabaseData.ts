@@ -1,5 +1,12 @@
 import { SupabaseClient } from "@supabase/supabase-js";
-import { DAY_NAMES, DISH_REMINDER_THRESHOLD_MS } from "./logic";
+import {
+  DAY_NAMES,
+  DEFAULT_DAILY_CHECKS,
+  DISHWASHER_CHORE_TITLE,
+  DISH_REMINDER_THRESHOLD_MS,
+  WEEKLY_HOUSE_CHORES,
+  resetStaleDailyRules,
+} from "./logic";
 import { createSeedState, generateUuid } from "./seed";
 import {
   Chore,
@@ -133,7 +140,13 @@ function normalizeRepairStatus(raw: string): RepairStatus {
 }
 
 function normalizeTab(raw: string | undefined): TabKey {
-  if (raw === "today" || raw === "supplies" || raw === "chores" || raw === "repairs") {
+  if (
+    raw === "today" ||
+    raw === "supplies" ||
+    raw === "chores" ||
+    raw === "repairs" ||
+    raw === "roommates"
+  ) {
     return raw;
   }
   return "today";
@@ -377,7 +390,7 @@ export async function loadUserHouseFlowState(
     clearedAt: row.cleared_at,
   }));
 
-  const chores: Chore[] = ((choresRes.data ?? []) as ChoreRow[]).map((row) => ({
+  const rawChores: Chore[] = ((choresRes.data ?? []) as ChoreRow[]).map((row) => ({
     id: row.id,
     householdId: row.household_id,
     title: row.title,
@@ -388,6 +401,14 @@ export async function loadUserHouseFlowState(
     rotationIndex: row.rotation_index ?? 0,
     completedAt: row.completed_at,
   }));
+
+  const chores = await migrateLegacyWeeklyChoresIfNeeded(
+    client,
+    userId,
+    householdId,
+    memberLabels,
+    rawChores
+  );
 
   const supplies: SupplyItem[] = ((suppliesRes.data ?? []) as SupplyItemRow[]).map((row) => ({
     id: row.id,
@@ -411,7 +432,7 @@ export async function loadUserHouseFlowState(
     fixedAt: row.fixed_at,
   }));
 
-  const rules: HouseRule[] = ((rulesRes.data ?? []) as HouseRuleRow[]).map((row) => ({
+  const rawRules: HouseRule[] = ((rulesRes.data ?? []) as HouseRuleRow[]).map((row) => ({
     id: row.id,
     householdId: row.household_id,
     title: row.title,
@@ -419,6 +440,30 @@ export async function loadUserHouseFlowState(
     checked: row.checked,
     lastCheckedAt: row.last_checked_at,
   }));
+
+  const migratedRules = await migrateLegacyHouseRulesIfNeeded(
+    client,
+    userId,
+    householdId,
+    rawRules
+  );
+
+  const { rules, resetIds } = resetStaleDailyRules(migratedRules);
+  if (resetIds.length > 0) {
+    const resetSet = new Set(resetIds);
+    await Promise.all(
+      rules
+        .filter((rule) => resetSet.has(rule.id))
+        .map((rule) =>
+          updateHouseRuleCheckedInDb(
+            client,
+            rule.id,
+            false,
+            rule.lastCheckedAt
+          )
+        )
+    );
+  }
 
   const reminders = (remindersRes.data ?? []) as ReminderRow[];
   const weekNumber =
@@ -487,12 +532,16 @@ export async function upsertUiPreferences(
   householdId: string,
   preferences: UiPreferences
 ): Promise<void> {
+  // ui_preferences.active_tab check constraint in SQL allows today/supplies/chores/repairs.
+  const dbActiveTab =
+    preferences.activeTab === "roommates" ? "today" : preferences.activeTab;
+
   const { error } = await client.from("ui_preferences").upsert(
     {
       user_id: userId,
       household_id: householdId,
       theme: preferences.theme,
-      active_tab: preferences.activeTab,
+      active_tab: dbActiveTab,
       active_member_label: preferences.activeMemberLabel,
       simulated_hours_offset: preferences.simulatedHoursOffset,
       force_garbage_eve: preferences.forceGarbageEve,
@@ -500,6 +549,32 @@ export async function upsertUiPreferences(
     { onConflict: "user_id" }
   );
   throwIfError(error, "Failed to save UI preferences");
+}
+
+/** Updates the household's display address/name in households.name. */
+export async function updateHouseholdNameInDb(
+  client: SupabaseClient,
+  householdId: string,
+  name: string
+): Promise<void> {
+  const { error } = await client
+    .from("households")
+    .update({ name })
+    .eq("id", householdId);
+  throwIfError(error, "Failed to save house address");
+}
+
+/** Updates the household's customizable roommate list in households.member_labels. */
+export async function updateMemberLabelsInDb(
+  client: SupabaseClient,
+  householdId: string,
+  memberLabels: string[]
+): Promise<void> {
+  const { error } = await client
+    .from("households")
+    .update({ member_labels: memberLabels })
+    .eq("id", householdId);
+  throwIfError(error, "Failed to save roommates");
 }
 
 export async function insertDishEntry(
@@ -634,6 +709,212 @@ export async function updateChoreStatusInDb(
     .update({ status, completed_at: completedAt })
     .eq("id", choreId);
   throwIfError(error, "Failed to update chore status");
+}
+
+const LEGACY_WEEKLY_CHORE_MAP: Record<string, string> = {
+  "kitchen counters & fridge cleanout": "Wipe Down Kitchen",
+  "bathroom scrub & vanity": "Clean Main Floor Bathroom",
+  "clean bathrooms": "Clean Main Floor Bathroom",
+  "living room & hall vacuum": "Clean Floors",
+  "vacuum carpets": "Clean Floors",
+  "sweep floors": "Clean Floors",
+  "mop floors": "Clean Floors",
+};
+
+const REMOVED_WEEKLY_CHORE_TITLES = new Set([
+  "sweep porch",
+  "porch, yard & sidewalk leaves",
+]);
+
+async function migrateLegacyWeeklyChoresIfNeeded(
+  client: SupabaseClient,
+  userId: string,
+  householdId: string,
+  memberLabels: string[],
+  chores: Chore[]
+): Promise<Chore[]> {
+  const weeklyChores = chores.filter((c) => c.isWeeklyRotation);
+  const existingWeeklyTitles = new Set(
+    weeklyChores.map((c) => c.title.trim().toLowerCase())
+  );
+  const hasLegacyWeekly = weeklyChores.some(
+    (c) => c.title.trim().toLowerCase() in LEGACY_WEEKLY_CHORE_MAP
+  );
+  const hasRemovedWeekly = weeklyChores.some((c) =>
+    REMOVED_WEEKLY_CHORE_TITLES.has(c.title.trim().toLowerCase())
+  );
+  const missingCanonicalWeekly = WEEKLY_HOUSE_CHORES.some(
+    (template) => !existingWeeklyTitles.has(template.title.toLowerCase())
+  );
+  const hasDishwasherChore = chores.some(
+    (c) =>
+      c.title.trim().toLowerCase() === DISHWASHER_CHORE_TITLE.toLowerCase()
+  );
+
+  if (
+    !hasLegacyWeekly &&
+    !hasRemovedWeekly &&
+    !missingCanonicalWeekly &&
+    hasDishwasherChore
+  ) {
+    return chores;
+  }
+
+  let nextWeekly = weeklyChores;
+  if (hasLegacyWeekly || hasRemovedWeekly || missingCanonicalWeekly) {
+    nextWeekly = WEEKLY_HOUSE_CHORES.map((template) => {
+      const matching = weeklyChores.filter((c) => {
+        const lower = c.title.trim().toLowerCase();
+        return (
+          lower === template.title.toLowerCase() ||
+          LEGACY_WEEKLY_CHORE_MAP[lower] === template.title
+        );
+      });
+
+      const preferred =
+        matching.find((c) => c.status === "completed") ??
+        matching.find((c) => c.status === "in_progress") ??
+        matching[0];
+
+      const fallbackIdx =
+        memberLabels.length > 0
+          ? template.rotationIndex % memberLabels.length
+          : 0;
+
+      return {
+        id: generateUuid(),
+        householdId,
+        title: template.title,
+        area: template.area,
+        status: preferred?.status ?? "open",
+        assignedToLabel:
+          preferred?.assignedToLabel ?? memberLabels[fallbackIdx] ?? "Housemate",
+        isWeeklyRotation: true,
+        rotationIndex: preferred?.rotationIndex ?? fallbackIdx,
+        completedAt: preferred?.completedAt ?? null,
+      };
+    });
+
+    await replaceWeeklyChoresInDb(client, userId, householdId, nextWeekly);
+  }
+
+  const customChores = chores.filter((c) => !c.isWeeklyRotation);
+  if (!hasDishwasherChore) {
+    const dishwasherChore: Chore = {
+      id: generateUuid(),
+      householdId,
+      title: DISHWASHER_CHORE_TITLE,
+      area: "kitchen",
+      status: "open",
+      assignedToLabel: memberLabels[0] ?? "Housemate",
+      isWeeklyRotation: false,
+      rotationIndex: 0,
+      completedAt: null,
+    };
+    await insertChoreInDb(client, userId, dishwasherChore);
+    customChores.unshift(dishwasherChore);
+  }
+
+  return [...nextWeekly, ...customChores];
+}
+
+const LEGACY_HOUSE_RULE_MAP: Record<string, string> = {
+  "hallway lights off by 11:00 pm": "Light check",
+  "front & back doors locked": "Door check",
+  "fridge cleanout before trash night": "Clean up any leftover trash",
+  "dishes cleared within 2 hours": "Rinse any dishes in sink",
+};
+
+async function migrateLegacyHouseRulesIfNeeded(
+  client: SupabaseClient,
+  userId: string,
+  householdId: string,
+  rules: HouseRule[]
+): Promise<HouseRule[]> {
+  const legacyRules = rules.filter(
+    (r) => r.title.trim().toLowerCase() in LEGACY_HOUSE_RULE_MAP
+  );
+  if (legacyRules.length === 0) return rules;
+
+  const customRules = rules.filter(
+    (r) => !(r.title.trim().toLowerCase() in LEGACY_HOUSE_RULE_MAP)
+  );
+  const existingCustomTitles = new Set(
+    customRules.map((r) => r.title.trim().toLowerCase())
+  );
+
+  const migratedDefaults: HouseRule[] = DEFAULT_DAILY_CHECKS.filter(
+    (check) => !existingCustomTitles.has(check.title.toLowerCase())
+  ).map((check) => {
+    const matchedLegacy = legacyRules.find(
+      (r) => LEGACY_HOUSE_RULE_MAP[r.title.trim().toLowerCase()] === check.title
+    );
+    return {
+      id: generateUuid(),
+      householdId,
+      title: check.title,
+      subtitle: check.subtitle,
+      checked: matchedLegacy?.checked ?? false,
+      lastCheckedAt: matchedLegacy?.lastCheckedAt ?? null,
+    };
+  });
+
+  for (const legacyRule of legacyRules) {
+    const { error: deleteError } = await client
+      .from("house_rules")
+      .delete()
+      .eq("id", legacyRule.id);
+    throwIfError(deleteError, "Failed to remove legacy house rule");
+  }
+
+  if (migratedDefaults.length > 0) {
+    const { error: insertError } = await client.from("house_rules").insert(
+      migratedDefaults.map((rule) => ({
+        id: rule.id,
+        household_id: rule.householdId,
+        user_id: userId,
+        title: rule.title,
+        subtitle: rule.subtitle,
+        checked: rule.checked,
+        last_checked_at: rule.lastCheckedAt,
+      }))
+    );
+    throwIfError(insertError, "Failed to save updated daily checks");
+  }
+
+  return [...migratedDefaults, ...customRules];
+}
+
+export async function replaceWeeklyChoresInDb(
+  client: SupabaseClient,
+  userId: string,
+  householdId: string,
+  nextWeeklyChores: Chore[]
+): Promise<void> {
+  const { error: deleteError } = await client
+    .from("chores")
+    .delete()
+    .eq("household_id", householdId)
+    .eq("is_weekly_rotation", true);
+  throwIfError(deleteError, "Failed to clear previous weekly chores");
+
+  if (nextWeeklyChores.length === 0) return;
+
+  const { error: insertError } = await client.from("chores").insert(
+    nextWeeklyChores.map((chore) => ({
+      id: chore.id,
+      household_id: chore.householdId,
+      user_id: userId,
+      title: chore.title,
+      area: chore.area,
+      status: chore.status,
+      assigned_to_label: chore.assignedToLabel,
+      is_weekly_rotation: true,
+      rotation_index: chore.rotationIndex,
+      completed_at: chore.completedAt,
+    }))
+  );
+  throwIfError(insertError, "Failed to save updated weekly chores");
 }
 
 export async function advanceWeeklyRotationInDb(
